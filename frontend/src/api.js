@@ -94,6 +94,7 @@ export const FEEDBACK_TAGS = [
   "good taste",
   "insufficient quantity",
   "fresh & hygienic",
+  "poor hygiene",
   "bland",
 ];
 

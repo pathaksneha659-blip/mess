@@ -66,6 +66,14 @@ def test_flow():
         assert "Paneer tikka" in out["messages"][-2].content
         assert c.delete(f"/admin/menu/{mid}", headers=a).status_code == 200
 
+
+def test_health_endpoint_checks_database_readiness():
+    with TestClient(main.app) as c:
+        response = c.get("/health")
+        assert response.status_code == 200
+        assert response.json() == {"status": "ok"}
+
+
 def test_password_reset(monkeypatch):
     sent = {}
     monkeypatch.setattr(main, "send_password_reset_email", lambda email, token: sent.update(email=email, token=token))
@@ -115,6 +123,9 @@ def test_evaluation_counts_only_successfully_executed_tools():
         ToolMessage(content="menu rows", name="get_today_menu", tool_call_id="success"),
     ]
     assert agent.successfully_executed_tool_names(messages) == {"get_today_menu"}
+
+def test_agent_system_prompt_separates_tool_instructions():
+    assert "safety guarantee. request_feedback_confirmation" in agent._system_prompt()
 
 def test_chat_history_follow_up_and_confirmed_rating():
     with TestClient(main.app) as c:
@@ -177,6 +188,60 @@ def test_hinglish_follow_up():
         "and tomorrow?",
         [HumanMessage(content="When is paneer served this week?"), HumanMessage(content="and tomorrow?")],
     ) == "when is paneer served tomorrow"
+
+def test_fallback_search_routes_common_dish_questions(monkeypatch):
+    searches = []
+
+    def search(dish):
+        searches.append(dish)
+        return [{
+            "id": 1, "day": "Saturday", "date": str(sv.today()),
+            "meal_type": "lunch", "menu_items": [dish],
+        }]
+
+    monkeypatch.setattr(sv, "search", search)
+    questions = [
+        "Which meals contain EVAL_DISH?",
+        "Search the menu for EVAL_DISH.",
+        "Do we serve EVAL_DISH today or later?",
+        "Find all upcoming meals with EVAL_DISH.",
+        "Look up EVAL_DISH in the menu.",
+        "Is EVAL_DISH included in any upcoming meal?",
+        "When is EVAL_DISH served?",
+        "paneer kab milega?",
+    ]
+    for question in questions:
+        answer, tool_name, _ = agent._fallback_result(
+            question, [HumanMessage(content=question)]
+        )
+        assert tool_name == "search_dish"
+        assert "Saturday" in answer
+    assert searches == ["eval_dish"] * 7 + ["paneer"]
+
+def test_fallback_routes_explicit_date_and_multi_meal_requests(monkeypatch):
+    rows = [{
+        "id": 1, "day": sv.today().strftime("%A"), "date": str(sv.today()),
+        "meal_type": meal, "menu_items": [meal],
+    } for meal in ("breakfast", "lunch", "snacks", "dinner")]
+    monkeypatch.setattr(sv, "by_date", lambda day: rows)
+    dated = sv.today().isoformat()
+    _, date_tool, _ = agent._fallback_result(
+        f"Give me the menu for {dated}.", [HumanMessage(content=f"Give me the menu for {dated}.")]
+    )
+    _, all_meals_tool, _ = agent._fallback_result(
+        "Show breakfast, lunch, snacks, and dinner today.",
+        [HumanMessage(content="Show breakfast, lunch, snacks, and dinner today.")],
+    )
+    assert date_tool == "get_menu_by_date"
+    assert all_meals_tool == "get_today_menu"
+    _, dinner_tool, _ = agent._fallback_result(
+        "Is there dinner tomorrow?", [HumanMessage(content="Is there dinner tomorrow?")]
+    )
+    _, menu_tool, _ = agent._fallback_result(
+        "Is there a menu tomorrow?", [HumanMessage(content="Is there a menu tomorrow?")]
+    )
+    assert dinner_tool == "get_meal_details"
+    assert menu_tool == "get_menu_by_date"
 
 def test_llm_feedback_tool_requires_explicit_rating_and_recent_menu():
     with main.Session() as session:
@@ -448,6 +513,60 @@ def test_feedback_explainer_receives_only_sql_rows():
     assert agent.explain_feedback_summary(rows, llm=InspectingExplainer()) == (
         "The supplied table shows three ratings averaging four."
     )
+
+
+def test_ai_feedback_report_keeps_database_evidence_and_marks_small_samples():
+    source_clusters = [{
+        "category": "hygiene",
+        "count": 2,
+        "tags": [{"tag": "poor hygiene", "count": 2}],
+    }]
+    analytics_data = {
+        "overall": {
+            "total_feedback": 2,
+            "average_rating": 2.5,
+            "average_taste": 2.0,
+            "average_quality": 3.0,
+            "average_quantity": 4.0,
+            "average_hygiene": 1.5,
+            "rating_counts": {"taste": 2, "quality": 2, "quantity": 2, "hygiene": 2},
+        },
+        "most_liked_dishes": [{"dish": "Known Dish", "average_rating": 2.5, "ratings_count": 2}],
+        "least_liked_dishes": [{"dish": "Known Dish", "average_rating": 2.5, "ratings_count": 2}],
+        "complaint_clusters": source_clusters,
+        "sentiment_breakdown": {
+            "positive": {"count": 0, "percentage": 0},
+            "neutral": {"count": 0, "percentage": 0},
+            "negative": {"count": 2, "percentage": 100},
+        },
+        "source_feedback_ids": [101, 102],
+        "by_meal_type": [{"meal_type": "lunch", "avg_rating": 2.5, "count": 2}],
+        "top_requests": [{
+            "title": "Add safe lunch options",
+            "category": "add_dish",
+            "votes": 1,
+            "status": "pending",
+            "related_dish": "Known Dish",
+        }],
+    }
+
+    class ReportLLM:
+        def invoke(self, messages):
+            return AIMessage(content='{"summary":"Two ratings were recorded for this period."}')
+
+    report = agent.generate_ai_feedback_report(
+        analytics_data,
+        "2024-06-03",
+        "2024-06-10",
+        llm=ReportLLM(),
+    )
+    assert report["insufficient_data"] is True
+    assert report["source_feedback_ids"] == [101, 102]
+    assert report["complaint_clusters"] == source_clusters
+    assert report["sentiment_breakdown"] == analytics_data["sentiment_breakdown"]
+    assert report["quality_issues"]
+    assert report["requested_changes"] == ["Add safe lunch options [add_dish] (1 votes, status: pending)"]
+
 
 def test_weekly_menu_import_previews_and_requires_approved_unchanged_content():
     week_start = sv.today() - dt.timedelta(days=sv.today().weekday()) + dt.timedelta(days=14)

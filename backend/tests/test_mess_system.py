@@ -124,6 +124,7 @@ def test_extended_feedback_edit_window_and_privacy(monkeypatch):
                 "taste_rating": 5,
                 "quality_rating": 4,
                 "quantity_rating": 3,
+                "hygiene_rating": 4,
                 "tags": ["good taste", "insufficient quantity"],
                 "comment": "Tasty paratha, portions slightly small",
             },
@@ -135,6 +136,7 @@ def test_extended_feedback_edit_window_and_privacy(monkeypatch):
         assert len(my_fb) >= 1
         fb_id = next(x["id"] for x in my_fb if x["menu_id"] == mid)
         assert my_fb[0]["can_edit"] is True
+        assert my_fb[0]["hygiene_rating"] == 4
 
         # Student 2 cannot edit Student 1's feedback
         forbidden = c.put(
@@ -147,11 +149,13 @@ def test_extended_feedback_edit_window_and_privacy(monkeypatch):
         # Student 1 can edit within window
         updated = c.put(
             f"/feedback/{fb_id}",
-            json={"rating": 5, "taste_rating": 5, "quality_rating": 5, "quantity_rating": 4, "tags": ["good taste"], "comment": "Updated"},
+            json={"rating": 5, "taste_rating": 5, "quality_rating": 5, "quantity_rating": 4,
+                  "hygiene_rating": 5, "tags": ["good taste"], "comment": "Updated"},
             headers=s1_h,
         )
         assert updated.status_code == 200
         assert updated.json()["rating"] == 5
+        assert updated.json()["hygiene_rating"] == 5
 
         # Expired edit window blocks update
         monkeypatch.setenv("FEEDBACK_EDIT_WINDOW_MINUTES", "0")
@@ -179,6 +183,20 @@ def test_food_requests_votes_withdraw_and_admin_response():
         assert created.status_code == 201
         req_id = created.json()["id"]
         assert created.json()["votes_count"] == 1
+        duplicate = c.post(
+            "/requests",
+            json={
+                "title": "  ADD   MASALA DOSA ON SUNDAY ",
+                "description": "Duplicate title should point students to the existing request.",
+                "category": "add_dish",
+                "related_meal_type": "breakfast",
+                "related_dish": "Masala Dosa",
+            },
+            headers=s2_h,
+        )
+        assert duplicate.status_code == 409
+        assert [item["id"] for item in c.get("/requests?mine=true", headers=s1_h).json()] == [req_id]
+        assert c.get("/requests?mine=true", headers=s2_h).json() == []
 
         # Student 2 upvotes once, then toggles off
         v1 = c.post(f"/requests/{req_id}/vote", headers=s2_h)
@@ -200,6 +218,124 @@ def test_food_requests_votes_withdraw_and_admin_response():
 
         # Student 1 cannot withdraw an already accepted request
         assert c.delete(f"/requests/{req_id}", headers=s1_h).status_code == 400
+
+
+def test_hygiene_analytics_weekly_monthly_and_sentiment_evidence():
+    with TestClient(main.app) as c:
+        admin_h = _auth_headers(c, "admin@example.com", "adminpass1")
+        student_headers = [
+            _auth_headers(c, f"phase3_analytics_{i}@example.com", "password123", name=f"Analytics {i}")
+            for i in range(3)
+        ]
+        menu_ids = []
+        for meal_date, items in (
+            ("2024-06-03", ["Phase Three Curry"]),
+            ("2024-06-10", ["Phase Three Rice"]),
+        ):
+            menu = c.post(
+                "/admin/menu",
+                json={"date": meal_date, "meal_type": "lunch", "menu_items": items},
+                headers=admin_h,
+            )
+            assert menu.status_code == 201, menu.text
+            menu_ids.append(menu.json()["id"])
+
+        payloads = [
+            (menu_ids[0], 5, 5, 4, 4, 4, ["good taste"]),
+            (menu_ids[0], 1, 1, 2, 1, 2, ["too spicy", "poor hygiene"]),
+            (menu_ids[1], 3, 3, 3, 3, None, []),
+        ]
+        for headers, (menu_id, rating, taste, quality, quantity, hygiene, tags) in zip(student_headers, payloads):
+            response = c.post(
+                "/feedback",
+                json={
+                    "menu_id": menu_id,
+                    "rating": rating,
+                    "taste_rating": taste,
+                    "quality_rating": quality,
+                    "quantity_rating": quantity,
+                    "hygiene_rating": hygiene,
+                    "tags": tags,
+                },
+                headers=headers,
+            )
+            assert response.status_code == 201, response.text
+
+        result = c.get(
+            "/admin/analytics?start_date=2024-06-03&end_date=2024-06-10",
+            headers=admin_h,
+        )
+        assert result.status_code == 200
+        data = result.json()
+        assert data["overall"]["total_feedback"] == 3
+        assert data["overall"]["average_hygiene"] == 3
+        assert data["overall"]["rating_counts"]["hygiene"] == 2
+        assert data["sentiment_breakdown"]["positive"]["count"] == 1
+        assert data["sentiment_breakdown"]["neutral"]["count"] == 1
+        assert data["sentiment_breakdown"]["negative"]["count"] == 1
+        assert {row["period"]: row["count"] for row in data["by_week"]} == {
+            "2024-06-03": 2,
+            "2024-06-10": 1,
+        }
+        assert [(row["period"], row["count"]) for row in data["by_month"]] == [("2024-06", 3)]
+        taste_group = next(group for group in data["complaint_clusters"] if group["category"] == "taste")
+        hygiene_group = next(group for group in data["complaint_clusters"] if group["category"] == "hygiene")
+        assert taste_group["count"] == 1
+        assert hygiene_group["count"] == 1
+
+
+def test_generated_menu_plan_respects_verified_allergies_and_stays_draft():
+    with TestClient(main.app) as c:
+        admin_h = _auth_headers(c, "admin@example.com", "adminpass1")
+        student_h = _auth_headers(c, "phase3_draft_student@example.com", "password123", name="Draft Student")
+        assert c.put(
+            "/preferences",
+            json={"dietary_preferences": ["veg"], "allergies": ["peanuts"], "dislikes": []},
+            headers=student_h,
+        ).status_code == 200
+
+        for dish in (
+            {"name": "Phase Three Safe Curry", "dietary_tags": ["veg"], "allergens": [], "allergens_verified": True},
+            {"name": "Phase Three Peanut Curry", "dietary_tags": ["veg"], "allergens": ["peanuts"], "allergens_verified": True},
+            {"name": "Phase Three Unknown Curry", "dietary_tags": ["veg"], "allergens": [], "allergens_verified": False},
+        ):
+            created = c.post("/admin/dishes", json=dish, headers=admin_h)
+            assert created.status_code == 201, created.text
+
+        history = c.post(
+            "/admin/menu",
+            json={
+                "date": "2024-06-03",
+                "meal_type": "breakfast",
+                "menu_items": [
+                    "Phase Three Safe Curry",
+                    "Phase Three Peanut Curry",
+                    "Phase Three Unknown Curry",
+                ],
+            },
+            headers=admin_h,
+        )
+        assert history.status_code == 201, history.text
+
+        before_count = len(c.get("/menu/date/2024-06-03", headers=student_h).json())
+        non_monday = c.post(
+            "/admin/menu-plans/generate",
+            json={"week_start": "2024-06-04"},
+            headers=admin_h,
+        )
+        assert non_monday.status_code == 422
+
+        generated = c.post(
+            "/admin/menu-plans/generate",
+            json={"week_start": "2024-06-17"},
+            headers=admin_h,
+        )
+        assert generated.status_code == 201, generated.text
+        plan = generated.json()
+        assert plan["status"] == "draft"
+        assert len(plan["entries"]) == 7
+        assert all(entry["menu_items"] == ["Phase Three Safe Curry"] for entry in plan["entries"])
+        assert len(c.get("/menu/date/2024-06-03", headers=student_h).json()) == before_count
 
 
 def test_analytics_export_ai_report_and_menu_planning():
@@ -227,6 +363,9 @@ def test_analytics_export_ai_report_and_menu_planning():
         )
         assert ai_res.status_code == 201
         assert "summary" in ai_res.json()
+        assert "sentiment_breakdown" in ai_res.json()
+        assert "complaint_clusters" in ai_res.json()
+        assert "insufficient_data" in ai_res.json()
         assert len(c.get("/admin/ai/reports", headers=admin_h).json()) >= 1
 
         # Menu Planning: Draft -> Compare -> Publish

@@ -13,7 +13,7 @@ from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from fastapi.responses import StreamingResponse, Response, FileResponse
 from pydantic import BaseModel, EmailStr, Field, ValidationError, field_validator
 from sqlalchemy import select, delete, func
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from slowapi import Limiter, _rate_limit_exceeded_handler
 from slowapi.errors import RateLimitExceeded
 from slowapi.util import get_remote_address
@@ -76,6 +76,17 @@ app.add_middleware(
 )
 
 
+@app.get("/health")
+def health():
+    try:
+        with Session() as session:
+            session.execute(select(1))
+    except SQLAlchemyError as error:
+        logger.error("Health check database query failed (%s)", type(error).__name__)
+        raise HTTPException(503, "Database unavailable")
+    return {"status": "ok"}
+
+
 class Login(BaseModel):
     email: EmailStr
     password: str = Field(min_length=8, max_length=64)
@@ -111,6 +122,7 @@ class FeedbackIn(BaseModel):
     taste_rating: int | None = Field(default=None, ge=1, le=5)
     quality_rating: int | None = Field(default=None, ge=1, le=5)
     quantity_rating: int | None = Field(default=None, ge=1, le=5)
+    hygiene_rating: int | None = Field(default=None, ge=1, le=5)
     tags: list[TagText] = Field(default_factory=list, max_length=10)
     comment: str = Field("", max_length=500)
 
@@ -125,6 +137,7 @@ class FeedbackUpdateIn(BaseModel):
     taste_rating: int | None = Field(default=None, ge=1, le=5)
     quality_rating: int | None = Field(default=None, ge=1, le=5)
     quantity_rating: int | None = Field(default=None, ge=1, le=5)
+    hygiene_rating: int | None = Field(default=None, ge=1, le=5)
     tags: list[TagText] = Field(default_factory=list, max_length=10)
     comment: str = Field("", max_length=500)
 
@@ -197,6 +210,14 @@ class FoodRequestIn(BaseModel):
     related_meal_type: Literal["", "breakfast", "lunch", "snacks", "dinner"] = ""
     related_dish: str = Field("", max_length=120)
 
+    @field_validator("title")
+    @classmethod
+    def clean_title(cls, title):
+        title = " ".join(title.split())
+        if len(title) < 3:
+            raise ValueError("Title must contain at least 3 non-space characters")
+        return title
+
 
 class FoodRequestAdminUpdate(BaseModel):
     status: RequestStatus
@@ -216,6 +237,10 @@ class MenuPlanIn(BaseModel):
     week_start: dt.date
     entries: list[MenuIn] = Field(default_factory=list, max_length=40)
     notes: str = Field("", max_length=500)
+
+
+class MenuPlanGenerateIn(BaseModel):
+    week_start: dt.date
 
 
 class MenuPlanPublishIn(BaseModel):
@@ -815,6 +840,7 @@ def feedback(d: FeedbackIn, u: User = Depends(current_user)):
             taste_rating=d.taste_rating,
             quality_rating=d.quality_rating,
             quantity_rating=d.quantity_rating,
+            hygiene_rating=d.hygiene_rating,
             tags=d.tags,
             mess_id=u.mess_id,
         )
@@ -834,6 +860,7 @@ def edit_feedback(feedback_id: int, d: FeedbackUpdateIn, u: User = Depends(curre
             taste_rating=d.taste_rating,
             quality_rating=d.quality_rating,
             quantity_rating=d.quantity_rating,
+            hygiene_rating=d.hygiene_rating,
             tags=d.tags,
         )
     except LookupError as e:
@@ -869,6 +896,7 @@ def all_feedback(u: User = Depends(admin)):
                 "taste_rating": f.taste_rating,
                 "quality_rating": f.quality_rating,
                 "quantity_rating": f.quantity_rating,
+                "hygiene_rating": f.hygiene_rating,
                 "tags": f.tags or [],
                 "comment": f.comment,
                 "created_at": f.created_at.isoformat() if f.created_at else None,
@@ -929,6 +957,7 @@ def _request_view(req: FoodRequest, author_name: str, votes: int, voted_by_me: b
 def list_food_requests(
     status: RequestStatus | None = None,
     category: RequestCategory | None = None,
+    mine: bool = False,
     u: User = Depends(current_user),
 ):
     with Session() as s:
@@ -942,6 +971,8 @@ def list_food_requests(
             stmt = stmt.where(FoodRequest.status == status)
         if category:
             stmt = stmt.where(FoodRequest.category == category)
+        if mine:
+            stmt = stmt.where(FoodRequest.user_id == u.id)
         rows = s.execute(
             stmt.group_by(FoodRequest.id, User.name)
             .order_by(func.count(RequestVote.id).desc(), FoodRequest.created_at.desc())
@@ -953,6 +984,13 @@ def list_food_requests(
 @app.post("/requests", status_code=201)
 def create_food_request(d: FoodRequestIn, u: User = Depends(current_user)):
     with Session() as s:
+        s.scalar(select(Mess.id).where(Mess.id == u.mess_id).with_for_update())
+        existing_titles = s.scalars(
+            select(FoodRequest.title).where(FoodRequest.mess_id == u.mess_id)
+        ).all()
+        title_key = " ".join(d.title.casefold().split())
+        if any(" ".join(title.casefold().split()) == title_key for title in existing_titles):
+            raise HTTPException(409, "A request with this title already exists; support it instead.")
         req = FoodRequest(
             mess_id=u.mess_id,
             user_id=u.id,
@@ -1099,7 +1137,17 @@ def run_ai_analysis(d: AIAnalyzeIn, u: User = Depends(admin)):
             quality_issues=report_dict["quality_issues"],
             requested_changes=report_dict["requested_changes"],
             menu_suggestions=report_dict["menu_suggestions"],
-            stats_snapshot=data["overall"],
+            sentiment_breakdown=report_dict["sentiment_breakdown"],
+            complaint_clusters=report_dict["complaint_clusters"],
+            source_feedback_ids=report_dict["source_feedback_ids"],
+            insufficient_data=report_dict["insufficient_data"],
+            stats_snapshot={
+                **data["overall"],
+                "sentiment_breakdown": report_dict["sentiment_breakdown"],
+                "complaint_clusters": report_dict["complaint_clusters"],
+                "weekly_trends": data["by_week"],
+                "monthly_trends": data["by_month"],
+            },
             generated_by=u.id,
         )
         s.add(rec)
@@ -1114,6 +1162,10 @@ def run_ai_analysis(d: AIAnalyzeIn, u: User = Depends(admin)):
             "quality_issues": rec.quality_issues,
             "requested_changes": rec.requested_changes,
             "menu_suggestions": rec.menu_suggestions,
+            "sentiment_breakdown": rec.sentiment_breakdown,
+            "complaint_clusters": rec.complaint_clusters,
+            "insufficient_data": rec.insufficient_data,
+            "evidence": rec.stats_snapshot,
             "stats_snapshot": rec.stats_snapshot,
             "created_at": rec.created_at.isoformat() if rec.created_at else None,
         }
@@ -1136,6 +1188,10 @@ def list_ai_reports(u: User = Depends(admin)):
             "quality_issues": r.quality_issues,
             "requested_changes": r.requested_changes,
             "menu_suggestions": r.menu_suggestions,
+            "sentiment_breakdown": r.sentiment_breakdown,
+            "complaint_clusters": r.complaint_clusters,
+            "insufficient_data": r.insufficient_data,
+            "evidence": r.stats_snapshot,
             "stats_snapshot": r.stats_snapshot,
             "created_at": r.created_at.isoformat() if r.created_at else None,
         }
@@ -1167,6 +1223,29 @@ def list_menu_plans(u: User = Depends(editor_or_above)):
             select(MenuPlan).where(MenuPlan.mess_id == u.mess_id).order_by(MenuPlan.week_start.desc(), MenuPlan.id.desc())
         ).all()
     return [_plan_view(p) for p in rows]
+
+
+@app.post("/admin/menu-plans/generate", status_code=201)
+def generate_menu_plan(d: MenuPlanGenerateIn, u: User = Depends(editor_or_above)):
+    if d.week_start.weekday() != 0:
+        raise HTTPException(422, "week_start must be a Monday")
+    try:
+        entries, notes = analytics.generate_weekly_menu_entries(u.mess_id, d.week_start)
+    except ValueError as e:
+        raise HTTPException(422, str(e)) from e
+    with Session() as s:
+        plan = MenuPlan(
+            mess_id=u.mess_id,
+            title=f"Recommended Menu for week of {d.week_start}",
+            week_start=d.week_start,
+            status="draft",
+            entries=entries,
+            notes=notes,
+            created_by=u.id,
+        )
+        s.add(plan)
+        s.commit()
+        return _plan_view(plan)
 
 
 @app.post("/admin/menu-plans", status_code=201)

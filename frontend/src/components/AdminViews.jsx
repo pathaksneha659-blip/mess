@@ -387,6 +387,13 @@ export function WeeklyPlannerView({ isAdmin }) {
   const [comparison, setComparison] = useState(null);
   const [msg, setMsg] = useState("");
   const [err, setErr] = useState("");
+  const [editingPlanId, setEditingPlanId] = useState(null);
+  const [generating, setGenerating] = useState(false);
+  const [importText, setImportText] = useState("");
+  const [importPreview, setImportPreview] = useState(null);
+  const [importBusy, setImportBusy] = useState(false);
+  const [importMsg, setImportMsg] = useState("");
+  const [importErr, setImportErr] = useState("");
 
   const parseLines = (text) =>
     text
@@ -403,18 +410,95 @@ export function WeeklyPlannerView({ isAdmin }) {
         };
       });
 
+  const previewMenuImport = async () => {
+    setImportBusy(true);
+    setImportMsg("");
+    setImportErr("");
+    setImportPreview(null);
+    try {
+      const preview = await api("/admin/menu/import/preview", { text: importText }, "POST");
+      setImportPreview(preview);
+      if (preview.entries.length > 0 && preview.errors.length === 0) {
+        setImportMsg("Preview ready. Check every date and dish before approving the import.");
+      }
+    } catch (error) {
+      setImportErr(error.message);
+    } finally {
+      setImportBusy(false);
+    }
+  };
+
+  const approveAndSaveImport = async () => {
+    if (!importPreview?.preview_hash || importPreview.errors.length > 0) return;
+    if (!confirm("Approve and save these menu entries to the official menu?")) return;
+    setImportBusy(true);
+    setImportMsg("");
+    setImportErr("");
+    try {
+      const result = await api("/admin/menu/import/commit", {
+        text: importText,
+        preview_hash: importPreview.preview_hash,
+        approved: true,
+      }, "POST");
+      setImportMsg(`Saved ${result.saved.length} menu entries.`);
+      setImportText("");
+      setImportPreview(null);
+    } catch (error) {
+      setImportErr(error.message);
+    } finally {
+      setImportBusy(false);
+    }
+  };
+
   const saveDraft = async (e) => {
     e.preventDefault();
     setMsg("");
     setErr("");
     try {
       const entries = parseLines(pasteText);
-      await api("/admin/menu-plans", { title, week_start: weekStart, entries, notes }, "POST");
-      setMsg("Menu plan saved as Draft.");
+      const body = { title, week_start: weekStart, entries, notes };
+      if (editingPlanId) {
+        await api(`/admin/menu-plans/${editingPlanId}`, body, "PUT");
+        setMsg("Draft updated.");
+      } else {
+        await api("/admin/menu-plans", body, "POST");
+        setMsg("Menu plan saved as Draft.");
+      }
+      setEditingPlanId(null);
       setPasteText("");
       plans.load();
     } catch (error) {
       setErr(error.message);
+    }
+  };
+
+  const editPlan = (plan) => {
+    setEditingPlanId(plan.id);
+    setTitle(plan.title);
+    setWeekStart(plan.week_start);
+    setNotes(plan.notes || "");
+    setPasteText((plan.entries || []).map((entry) =>
+      [entry.date, entry.meal_type, (entry.menu_items || []).join(", "), entry.special_notes || ""]
+        .filter((part, index) => index < 3 || part)
+        .join(" | ")
+    ).join("\n"));
+    setMsg(`Editing draft: ${plan.title}`);
+    setErr("");
+  };
+
+  const generateDraft = async () => {
+    setGenerating(true);
+    setMsg("");
+    setErr("");
+    try {
+      const plan = await api("/admin/menu-plans/generate", { week_start: weekStart }, "POST");
+      editPlan(plan);
+      setMsg("Recommendation draft generated. Review and save your edits before publishing.");
+      plans.load();
+    } catch (error) {
+      setErr(error.message);
+    } finally {
+      setGenerating(false);
     }
   };
 
@@ -442,6 +526,60 @@ export function WeeklyPlannerView({ isAdmin }) {
 
   return (
     <div className="grid gap-5">
+      <section className="cup grid gap-3">
+        <h2 className="text-xl font-extrabold">Import Weekly Menu</h2>
+        <p className="text-sm text-slate-600">
+          Paste one entry per line: <code>YYYY-MM-DD | meal_type | dish 1, dish 2 | optional notes</code>.
+          Preview does not save anything.
+        </p>
+        <textarea
+          rows="6"
+          value={importText}
+          onChange={(event) => {
+            setImportText(event.target.value);
+            setImportPreview(null);
+            setImportMsg("");
+            setImportErr("");
+          }}
+          placeholder="2026-12-28 | breakfast | Poha, Tea | Serve hot"
+          aria-label="Weekly menu text to import"
+        />
+        <div className="flex flex-wrap gap-2">
+          <button type="button" disabled={importBusy || !importText.trim()} onClick={previewMenuImport}>
+            {importBusy ? "Please wait…" : "Preview Menu"}
+          </button>
+          <button
+            type="button"
+            disabled={importBusy || !importPreview?.preview_hash || importPreview.errors.length > 0}
+            onClick={approveAndSaveImport}
+          >
+            Approve and save menu
+          </button>
+        </div>
+        {importMsg && <p role="status" className="text-sm text-[#2f6b4f]">{importMsg}</p>}
+        {importErr && <p role="alert" className="text-sm text-[#b23a2b]">{importErr}</p>}
+        {importPreview && (
+          <div className="grid gap-2 rounded-lg border border-slate-200 p-3" aria-live="polite">
+            <h3 className="font-bold">Parsed menu preview</h3>
+            {importPreview.errors.length > 0 && (
+              <ul className="list-disc pl-5 text-sm text-[#b23a2b]">
+                {importPreview.errors.map((message, index) => <li key={index}>{message}</li>)}
+              </ul>
+            )}
+            {importPreview.entries.length === 0 && importPreview.errors.length === 0 && (
+              <p className="text-sm text-slate-500">No menu entries to preview.</p>
+            )}
+            {importPreview.entries.map((entry, index) => (
+              <div key={`${entry.date}-${entry.meal_type}-${index}`} className="rounded bg-slate-50 p-2 text-sm">
+                <b>{entry.date} · {entry.meal_type}</b>
+                <p>{entry.menu_items.join(", ")}</p>
+                {entry.special_notes && <p className="text-xs text-slate-600">{entry.special_notes}</p>}
+              </div>
+            ))}
+          </div>
+        )}
+      </section>
+
       <form onSubmit={saveDraft} className="cup grid gap-3">
         <h2 className="text-xl font-extrabold">Create Weekly Menu Draft</h2>
         <div className="grid gap-2 sm:grid-cols-2">
@@ -459,7 +597,22 @@ export function WeeklyPlannerView({ isAdmin }) {
           required
         />
         <input value={notes} onChange={(e) => setNotes(e.target.value)} placeholder="Planning notes (optional)" />
-        <button>Save as Draft</button>
+        <div className="flex flex-wrap gap-2">
+          <button disabled={generating}>{editingPlanId ? "Save Draft Changes" : "Save as Draft"}</button>
+          <button type="button" className="secondary" disabled={generating} onClick={generateDraft}>
+            {generating ? "Generating…" : "Generate Evidence-Based Draft"}
+          </button>
+          {editingPlanId && (
+            <button type="button" className="secondary" onClick={() => {
+              setEditingPlanId(null);
+              setPasteText("");
+              setNotes("");
+              setMsg("");
+            }}>
+              Cancel Edit
+            </button>
+          )}
+        </div>
         {msg && <p role="status" className="text-sm text-[#2f6b4f]">{msg}</p>}
         {err && <p role="alert" className="text-sm text-[#b23a2b]">{err}</p>}
       </form>
@@ -501,6 +654,11 @@ export function WeeklyPlannerView({ isAdmin }) {
               <button type="button" className="secondary" onClick={() => comparePlan(p.id)}>
                 Compare with History
               </button>
+              {p.status === "draft" && (
+                <button type="button" className="secondary" onClick={() => editPlan(p)}>
+                  Edit Draft
+                </button>
+              )}
               {isAdmin && p.status === "draft" && (
                 <button type="button" onClick={() => publishPlan(p.id)}>
                   Approve & Publish
@@ -572,14 +730,16 @@ export function AnalyticsView() {
       </div>
 
       {analytics.loading && <p role="status">Loading analytics…</p>}
+      {analytics.error && <p role="alert" className="text-sm text-[#b23a2b]">{analytics.error}</p>}
       {!analytics.loading && d?.overall && (
         <>
-          <div className="grid gap-3 sm:grid-cols-5">
+          <div className="grid gap-3 sm:grid-cols-3 lg:grid-cols-6">
             <div className="cup text-center"><p className="text-xs text-slate-500">Total Ratings</p><p className="text-2xl font-extrabold">{ov.total_feedback}</p></div>
             <div className="cup text-center"><p className="text-xs text-slate-500">Avg Overall</p><p className="text-2xl font-extrabold">{ov.average_rating ?? "-"}</p></div>
             <div className="cup text-center"><p className="text-xs text-slate-500">Avg Taste</p><p className="text-2xl font-extrabold">{ov.average_taste ?? "-"}</p></div>
             <div className="cup text-center"><p className="text-xs text-slate-500">Avg Quality</p><p className="text-2xl font-extrabold">{ov.average_quality ?? "-"}</p></div>
             <div className="cup text-center"><p className="text-xs text-slate-500">Avg Quantity</p><p className="text-2xl font-extrabold">{ov.average_quantity ?? "-"}</p></div>
+            <div className="cup text-center"><p className="text-xs text-slate-500">Avg Hygiene</p><p className="text-2xl font-extrabold">{ov.average_hygiene ?? "-"}</p></div>
           </div>
 
           <div className="tray">
@@ -601,13 +761,54 @@ export function AnalyticsView() {
 
           <div className="tray">
             <div className="cup grid gap-3">
+              <h3 className="font-extrabold">Weekly Rating Trend</h3>
+              {d.by_week.length === 0 && <p className="text-sm text-slate-500">No weekly data yet.</p>}
+              {d.by_week.slice(-8).map((row) => (
+                <div key={row.period} className="grid gap-1 border-b border-slate-100 pb-2">
+                  <b className="text-sm">{row.period} ({row.count} feedback entries)</b>
+                  {[
+                    ["Overall", "average_rating", "overall"],
+                    ["Taste", "average_taste", "taste"],
+                    ["Quality", "average_quality", "quality"],
+                    ["Quantity", "average_quantity", "quantity"],
+                    ["Hygiene", "average_hygiene", "hygiene"],
+                  ].map(([label, valueKey, countKey]) => (
+                    <BarRow key={label} label={label} value={row[valueKey]} subtitle={`(${row.rating_counts[countKey]} ratings)`} />
+                  ))}
+                </div>
+              ))}
+            </div>
+            <div className="cup grid gap-3">
+              <h3 className="font-extrabold">Monthly Rating Trend</h3>
+              {d.by_month.length === 0 && <p className="text-sm text-slate-500">No monthly data yet.</p>}
+              {d.by_month.slice(-12).map((row) => (
+                <div key={row.period} className="grid gap-1 border-b border-slate-100 pb-2">
+                  <b className="text-sm">{row.period} ({row.count} feedback entries)</b>
+                  {[
+                    ["Overall", "average_rating", "overall"],
+                    ["Taste", "average_taste", "taste"],
+                    ["Quality", "average_quality", "quality"],
+                    ["Quantity", "average_quantity", "quantity"],
+                    ["Hygiene", "average_hygiene", "hygiene"],
+                  ].map(([label, valueKey, countKey]) => (
+                    <BarRow key={label} label={label} value={row[valueKey]} subtitle={`(${row.rating_counts[countKey]} ratings)`} />
+                  ))}
+                </div>
+              ))}
+            </div>
+          </div>
+
+          <div className="tray">
+            <div className="cup grid gap-3">
               <h3 className="font-extrabold">Most Liked Dishes</h3>
+              {d.most_liked_dishes.length === 0 && <p className="text-sm text-slate-500">No dish ratings yet.</p>}
               {d.most_liked_dishes.slice(0, 5).map((x) => (
                 <BarRow key={x.dish} label={x.dish} value={x.average_rating} subtitle={`(${x.ratings_count})`} />
               ))}
             </div>
             <div className="cup grid gap-3">
               <h3 className="font-extrabold">Least Liked Dishes</h3>
+              {d.least_liked_dishes.length === 0 && <p className="text-sm text-slate-500">No dish ratings yet.</p>}
               {d.least_liked_dishes.slice(0, 5).map((x) => (
                 <BarRow key={x.dish} label={x.dish} value={x.average_rating} subtitle={`(${x.ratings_count})`} />
               ))}
@@ -617,6 +818,7 @@ export function AnalyticsView() {
           <div className="tray">
             <div className="cup grid gap-2">
               <h3 className="font-extrabold">Common Feedback Tags</h3>
+              {d.common_complaints.length === 0 && <p className="text-sm text-slate-500">No tagged feedback yet.</p>}
               {d.common_complaints.map((t) => (
                 <div key={t.tag} className="flex justify-between text-sm">
                   <span>{t.tag}</span><b>{t.count}</b>
@@ -625,6 +827,7 @@ export function AnalyticsView() {
             </div>
             <div className="cup grid gap-2">
               <h3 className="font-extrabold">Most Requested Dishes & Changes</h3>
+              {d.top_requests.length === 0 && <p className="text-sm text-slate-500">No food requests yet.</p>}
               {d.top_requests.slice(0, 6).map((r) => (
                 <div key={r.id} className="flex justify-between text-sm">
                   <span>{r.title}</span><b>{r.votes} votes</b>
@@ -641,15 +844,18 @@ export function AnalyticsView() {
 export function AdminRequestsView() {
   const requests = useData("/requests");
   const [msg, setMsg] = useState("");
+  const [err, setErr] = useState("");
 
   const respond = async (e, id) => {
     const v = values(e);
+    setMsg("");
+    setErr("");
     try {
       await api(`/admin/requests/${id}`, v, "PATCH");
       setMsg("Updated request.");
       requests.load();
     } catch (error) {
-      setMsg(error.message);
+      setErr(error.message);
     }
   };
 
@@ -657,6 +863,7 @@ export function AdminRequestsView() {
     <div className="grid gap-4">
       <h2 className="text-2xl font-extrabold">Student Food Requests</h2>
       {msg && <p role="status" className="text-sm text-[#2f6b4f]">{msg}</p>}
+      {err && <p role="alert" className="text-sm text-[#b23a2b]">{err}</p>}
       <Status q={requests} emptyText="No student requests yet." />
       {requests.data.map((r) => (
         <div key={r.id} className="cup grid gap-2">
@@ -728,11 +935,51 @@ export function AIInsightsView() {
       <Status q={reports} emptyText="No AI reports generated yet." />
       {reports.data.map((r) => (
         <div key={r.id} className="cup grid gap-3">
+          {r.insufficient_data && (
+            <p role="status" className="rounded-lg bg-amber-50 p-3 text-sm text-amber-950">
+              Insufficient feedback data for a reliable trend. Counts below are the available records only.
+            </p>
+          )}
           <div className="flex justify-between text-xs text-slate-500">
             <span>Period: {r.period_start} to {r.period_end}</span>
             <span>Generated: {r.created_at ? new Date(r.created_at).toLocaleString() : ""}</span>
           </div>
           <p className="rounded-lg bg-emerald-50 p-3 text-sm font-medium text-emerald-950">{r.summary}</p>
+          {Object.keys(r.sentiment_breakdown || {}).length > 0 && (
+            <div className="flex flex-wrap gap-2 text-sm">
+              {Object.entries(r.sentiment_breakdown).map(([label, item]) => (
+                <span key={label} className="badge bg-slate-100 text-slate-700">
+                  {label}: {item.count} ({item.percentage == null ? "N/A" : `${item.percentage}%`})
+                </span>
+              ))}
+            </div>
+          )}
+          {r.evidence?.total_feedback != null && (
+            <div className="rounded-lg bg-slate-50 p-3 text-sm">
+              <b>Database evidence:</b> {r.evidence.total_feedback} feedback ratings; overall average{" "}
+              {r.evidence.average_rating ?? "N/A"}/5. Taste: {r.evidence.average_taste ?? "N/A"}{" "}
+              ({r.evidence.rating_counts?.taste ?? 0}), quality: {r.evidence.average_quality ?? "N/A"}{" "}
+              ({r.evidence.rating_counts?.quality ?? 0}), quantity: {r.evidence.average_quantity ?? "N/A"}{" "}
+              ({r.evidence.rating_counts?.quantity ?? 0}), hygiene: {r.evidence.average_hygiene ?? "N/A"}{" "}
+              ({r.evidence.rating_counts?.hygiene ?? 0}).
+            </div>
+          )}
+          {r.source_feedback_ids?.length > 0 && (
+            <p className="text-xs text-slate-500">
+              Source feedback records ({r.source_feedback_ids.length}): {r.source_feedback_ids.slice(0, 10).join(", ")}
+              {r.source_feedback_ids.length > 10 ? ", …" : ""}
+            </p>
+          )}
+          {r.complaint_clusters?.length > 0 && (
+            <div className="grid gap-1 text-sm">
+              <b>Issue groups (tag counts):</b>
+              {r.complaint_clusters.map((group) => (
+                <p key={group.category}>
+                  {group.category}: {group.count} — {group.tags.map((tag) => `${tag.tag} (${tag.count})`).join(", ")}
+                </p>
+              ))}
+            </div>
+          )}
           {r.positives?.length > 0 && (
             <div><b className="text-sm">Appreciated Dishes:</b><ul className="list-disc pl-5 text-sm">{r.positives.map((x, i) => <li key={i}>{x}</li>)}</ul></div>
           )}

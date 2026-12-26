@@ -31,6 +31,7 @@ function MealFeedbackForm({ meal, initialFeedback = null, onSaved }) {
   const [taste, setTaste] = useState(initialFeedback?.taste_rating ?? 5);
   const [quality, setQuality] = useState(initialFeedback?.quality_rating ?? 5);
   const [quantity, setQuantity] = useState(initialFeedback?.quantity_rating ?? 5);
+  const [hygiene, setHygiene] = useState(initialFeedback?.hygiene_rating ?? 5);
   const [tags, setTags] = useState(initialFeedback?.tags ?? []);
   const [comment, setComment] = useState(initialFeedback?.comment ?? "");
   const [busy, setBusy] = useState(false);
@@ -52,6 +53,7 @@ function MealFeedbackForm({ meal, initialFeedback = null, onSaved }) {
         taste_rating: taste,
         quality_rating: quality,
         quantity_rating: quantity,
+        hygiene_rating: hygiene,
         tags,
         comment,
       };
@@ -76,6 +78,7 @@ function MealFeedbackForm({ meal, initialFeedback = null, onSaved }) {
       <StarPicker label="Taste" value={taste} onChange={setTaste} />
       <StarPicker label="Food Quality" value={quality} onChange={setQuality} />
       <StarPicker label="Quantity / Sufficiency" value={quantity} onChange={setQuantity} />
+      <StarPicker label="Hygiene" value={hygiene} onChange={setHygiene} />
       <div>
         <p className="mb-1 text-xs font-medium text-slate-600">Optional tags</p>
         <div className="flex flex-wrap gap-1.5">
@@ -346,6 +349,7 @@ export function RateMealsView() {
         Submit one rating per meal. You can edit your rating within the allowed edit window. Your individual feedback is private.
       </p>
       <Status q={today} emptyText="No meals available to rate today." />
+      <Status q={myFb} emptyText="No previous ratings yet." />
       <div className="tray">
         {today.data.map((m) => {
           const existing = byMenuId[m.id];
@@ -388,7 +392,7 @@ export function MyFeedbackView() {
               <span className="badge bg-amber-100 text-amber-900">{f.rating} / 5 ★</span>
             </div>
             <p className="text-xs text-slate-600">
-              Taste: {f.taste_rating ?? "-"} · Quality: {f.quality_rating ?? "-"} · Quantity: {f.quantity_rating ?? "-"}
+              Taste: {f.taste_rating ?? "-"} · Quality: {f.quality_rating ?? "-"} · Quantity: {f.quantity_rating ?? "-"} · Hygiene: {f.hygiene_rating ?? "-"}
             </p>
             {f.tags?.length > 0 && (
               <div className="flex flex-wrap gap-1">
@@ -428,7 +432,12 @@ export function MyFeedbackView() {
 
 export function FoodRequestsView() {
   const [statusFilter, setStatusFilter] = useState("");
-  const queryPath = statusFilter ? `/requests?status=${encodeURIComponent(statusFilter)}` : "/requests";
+  const [mineOnly, setMineOnly] = useState(false);
+  const query = new URLSearchParams();
+  if (statusFilter) query.set("status", statusFilter);
+  if (mineOnly) query.set("mine", "true");
+  const queryString = query.toString();
+  const queryPath = `/requests${queryString ? `?${queryString}` : ""}`;
   const requests = useData(queryPath);
   const [msg, setMsg] = useState("");
   const [err, setErr] = useState("");
@@ -470,6 +479,8 @@ export function FoodRequestsView() {
     <div className="grid gap-5">
       <form onSubmit={submitRequest} className="cup grid gap-3">
         <h2 className="text-xl font-extrabold">Submit Food Request or Suggestion</h2>
+        {msg && <p role="status" className="text-sm text-[#2f6b4f]">{msg}</p>}
+        {err && <p role="alert" className="text-sm text-[#b23a2b]">{err}</p>}
         <input name="title" placeholder="Short title (e.g. Add masala dosa on Sunday breakfast)" minLength="3" maxLength="160" required />
         <div className="grid gap-2 sm:grid-cols-3">
           <select name="category" defaultValue="add_dish">
@@ -488,20 +499,23 @@ export function FoodRequestsView() {
         </div>
         <textarea name="description" rows="3" placeholder="Explain your suggestion or demand..." minLength="5" maxLength="1000" required />
         <button>Submit Request</button>
-        {msg && <p role="status" className="text-sm text-[#2f6b4f]">{msg}</p>}
-        {err && <p role="alert" className="text-sm text-[#b23a2b]">{err}</p>}
       </form>
 
       <div className="flex flex-wrap items-center justify-between gap-2">
         <h3 className="text-xl font-extrabold">Student Requests</h3>
-        <select className="w-auto" value={statusFilter} onChange={(e) => setStatusFilter(e.target.value)}>
-          <option value="">All statuses</option>
-          <option value="pending">Pending</option>
-          <option value="under_review">Under Review</option>
-          <option value="accepted">Accepted</option>
-          <option value="rejected">Rejected</option>
-          <option value="implemented">Implemented</option>
-        </select>
+        <div className="flex flex-wrap gap-2">
+          <button type="button" className={mineOnly ? "" : "secondary"} onClick={() => setMineOnly(!mineOnly)}>
+            {mineOnly ? "Show all mess requests" : "Show my request history"}
+          </button>
+          <select className="w-auto" value={statusFilter} onChange={(e) => setStatusFilter(e.target.value)}>
+            <option value="">All statuses</option>
+            <option value="pending">Pending</option>
+            <option value="under_review">Under Review</option>
+            <option value="accepted">Accepted</option>
+            <option value="rejected">Rejected</option>
+            <option value="implemented">Implemented</option>
+          </select>
+        </div>
       </div>
 
       <Status q={requests} emptyText="No food requests yet." />

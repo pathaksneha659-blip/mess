@@ -13,6 +13,7 @@ FEEDBACK_TAGS = [
     "good taste",
     "insufficient quantity",
     "fresh & hygienic",
+    "poor hygiene",
     "bland",
 ]
 
@@ -204,6 +205,7 @@ def feedback_view(fb: Feedback, menu: Menu | None = None) -> dict:
         "taste_rating": fb.taste_rating,
         "quality_rating": fb.quality_rating,
         "quantity_rating": fb.quantity_rating,
+        "hygiene_rating": fb.hygiene_rating,
         "tags": fb.tags or [],
         "comment": fb.comment,
         "created_at": fb.created_at.isoformat() if fb.created_at else None,
@@ -220,12 +222,13 @@ def add_feedback(
     taste_rating: int | None = None,
     quality_rating: int | None = None,
     quantity_rating: int | None = None,
+    hygiene_rating: int | None = None,
     tags: list[str] | None = None,
     mess_id: int = 1,
 ):
     if not 1 <= rating <= 5:
         raise ValueError("Rating must be from 1 to 5")
-    for sub in (taste_rating, quality_rating, quantity_rating):
+    for sub in (taste_rating, quality_rating, quantity_rating, hygiene_rating):
         if sub is not None and not 1 <= sub <= 5:
             raise ValueError("Sub-ratings must be from 1 to 5")
     with Session() as s:
@@ -246,6 +249,7 @@ def add_feedback(
         f.taste_rating = taste_rating
         f.quality_rating = quality_rating
         f.quantity_rating = quantity_rating
+        f.hygiene_rating = hygiene_rating
         f.tags = list(dict.fromkeys(tags or []))
         f.comment = (comment or "")[:500]
         f.updated_at = dt.datetime.now(dt.timezone.utc)
@@ -261,10 +265,14 @@ def update_feedback(
     taste_rating: int | None = None,
     quality_rating: int | None = None,
     quantity_rating: int | None = None,
+    hygiene_rating: int | None = None,
     tags: list[str] | None = None,
 ):
     if not 1 <= rating <= 5:
         raise ValueError("Rating must be from 1 to 5")
+    for sub in (taste_rating, quality_rating, quantity_rating, hygiene_rating):
+        if sub is not None and not 1 <= sub <= 5:
+            raise ValueError("Sub-ratings must be from 1 to 5")
     with Session() as s:
         f = s.get(Feedback, feedback_id)
         if not f:
@@ -277,6 +285,7 @@ def update_feedback(
         f.taste_rating = taste_rating
         f.quality_rating = quality_rating
         f.quantity_rating = quantity_rating
+        f.hygiene_rating = hygiene_rating
         f.tags = list(dict.fromkeys(tags or []))
         f.comment = (comment or "")[:500]
         f.updated_at = dt.datetime.now(dt.timezone.utc)
