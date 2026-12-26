@@ -1,0 +1,17 @@
+fastapi
+uvicorn
+sqlalchemy
+alembic
+slowapi
+pydantic[email]
+pyjwt
+bcrypt
+langgraph
+langgraph-checkpoint-sqlite
+langgraph-checkpoint-postgres
+langchain-groq
+psycopg[binary,pool]
+tzdata
+python-dotenv
+pypdf
+python-multipart
