@@ -18,9 +18,9 @@ services:
       - key: ADMIN_PASSWORD
         sync: false
       - key: CORS_ORIGINS
-        sync: false
+        value: https://frontend-nine-lake-52.vercel.app
       - key: FRONTEND_URL
-        sync: false
+        value: https://frontend-nine-lake-52.vercel.app
       - key: UPLOAD_DIR
         sync: false
       - key: APP_TZ
