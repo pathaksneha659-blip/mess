@@ -15,18 +15,12 @@ def _test_database_url(configured_url):
 os.environ.update(DATABASE_URL=_test_database_url(os.getenv("TEST_DATABASE_URL")), ADMIN_EMAIL="admin@example.com",
                   ADMIN_PASSWORD="adminpass1", JWT_SECRET="x" * 40, GROQ_API_KEY="")
 sys.path.insert(0, os.path.dirname(os.path.dirname(__file__)))
-from alembic import command
-from alembic.config import Config
 from fastapi.testclient import TestClient
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel
-from sqlalchemy import select
+from sqlalchemy import inspect, select
 import main, agent, services as sv
-
-@pytest.fixture(scope="module", autouse=True)
-def apply_migrations():
-    config = Config(os.path.join(os.path.dirname(__file__), "..", "alembic.ini"))
-    command.upgrade(config, "head")
+from db import Base, engine
 
 class Fake(FakeMessagesListChatModel):
     def bind_tools(self, tools): return self
@@ -38,6 +32,15 @@ def test_postgres_test_database_requires_disposable_named_database():
         _test_database_url("sqlite:///./mess_test.db")
     with pytest.raises(RuntimeError, match="disposable PostgreSQL database"):
         _test_database_url("postgresql+psycopg://localhost/mess_production")
+
+
+def test_startup_migrates_schema_before_seeding():
+    with TestClient(main.app):
+        with main.Session() as session:
+            existing_tables = set(inspect(engine).get_table_names())
+            assert set(Base.metadata.tables).issubset(existing_tables)
+            assert session.get(main.Mess, 1) is not None
+
 
 def test_flow():
     with TestClient(main.app) as c:

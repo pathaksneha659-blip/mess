@@ -3,10 +3,13 @@ import logging
 import hmac
 from contextlib import asynccontextmanager
 from email.message import EmailMessage
+from pathlib import Path
 from typing import Annotated, Literal
 from urllib.parse import quote
 import json
 import jwt, bcrypt
+from alembic import command
+from alembic.config import Config
 from fastapi import FastAPI, Depends, HTTPException, Request, UploadFile, File, Form, Query
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
@@ -48,6 +51,9 @@ def hash_pw(p): return bcrypt.hashpw(p.encode()[:72], bcrypt.gensalt()).decode()
 
 @asynccontextmanager
 async def lifespan(app):
+    migration_config = Config(str(Path(__file__).resolve().parent / "alembic.ini"))
+    command.upgrade(migration_config, "head")
+
     email, pw = os.getenv("ADMIN_EMAIL"), os.getenv("ADMIN_PASSWORD")
     checkpointer, close_checkpointer = agent.create_checkpointer()
     app.state.checkpointer = checkpointer
